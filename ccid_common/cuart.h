@@ -24,6 +24,7 @@
 #include <osmocom/core/select.h>
 #include "utils_ringbuffer.h"
 #include "libosmo_emb.h"
+#include "octsim_usb.h"
 
 struct usart_async_descriptor;
 
@@ -79,6 +80,8 @@ struct card_uart_driver {
 };
 
 struct card_uart {
+	/* Lifetime is the reader boot, independent of card power and presence. */
+	uint32_t stats[OCTSIM_STAT_COUNT];
 	/* member in global list of UARTs */
 	struct llist_head list;
 	/* driver serving this UART */
@@ -134,6 +137,12 @@ struct card_uart {
 		} asf4;
 	} u;
 };
+
+/* A USB reset-stats request can interrupt a main-loop increment. */
+static inline void cuart_count(struct card_uart *cuart, enum octsim_stat stat)
+{
+	__atomic_fetch_add(&cuart->stats[stat], 1, __ATOMIC_RELAXED);
+}
 
 static inline uint64_t cuart_get_deadline(struct card_uart *cuart)
 {

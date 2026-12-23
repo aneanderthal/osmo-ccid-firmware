@@ -85,6 +85,7 @@ void card_uart_wtime_poll(struct card_uart *cuart)
 	uint64_t deadline = cuart_get_deadline(cuart);
 	if (deadline && (int64_t)(get_jiffies() - deadline) >= 0) {
 		cuart_set_deadline(cuart, 0);
+		cuart_count(cuart, OCTSIM_WTIME_EXPIRED);
 		card_uart_notification(cuart, CUART_E_RX_TIMEOUT, NULL);
 	}
 }

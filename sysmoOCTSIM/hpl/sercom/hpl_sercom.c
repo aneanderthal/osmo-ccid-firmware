@@ -578,6 +578,7 @@ void _usart_async_set_irq_state(struct _usart_async_device *const device, const 
 	}
 }
 #include <hal_gpio.h>
+#include "octsim_uart_stats.h"
 /**
  * \internal Sercom interrupt handler
  *
@@ -604,10 +605,11 @@ static void _sercom_usart_interrupt_handler(struct _usart_async_device *device)
 		hri_sercomusart_clear_INTFLAG_RXC_bit(hw);
 		device->usart_cb.tx_done_cb(device);
 	} else if (hri_sercomusart_get_interrupt_RXC_bit(hw)) {
-		if (hri_sercomusart_read_STATUS_reg(hw)
-		    & (SERCOM_USART_STATUS_PERR | SERCOM_USART_STATUS_FERR | SERCOM_USART_STATUS_BUFOVF
-		       | SERCOM_USART_STATUS_ISF | SERCOM_USART_STATUS_COLL)) {
+		uint32_t status = hri_sercomusart_read_STATUS_reg(hw);
+		if (status & (SERCOM_USART_STATUS_PERR | SERCOM_USART_STATUS_FERR | SERCOM_USART_STATUS_BUFOVF
+			      | SERCOM_USART_STATUS_ISF | SERCOM_USART_STATUS_COLL)) {
 			hri_sercomusart_clear_STATUS_reg(hw, SERCOM_USART_STATUS_MASK);
+			octsim_uart_errors(_sercom_get_hardware_index(hw), status);
 			return;
 		}
 #if 0
@@ -627,7 +629,9 @@ static void _sercom_usart_interrupt_handler(struct _usart_async_device *device)
 	} else if (hri_sercomusart_get_interrupt_ERROR_bit(hw)) {
 		uint32_t status;
 
+		status = hri_sercomusart_read_STATUS_reg(hw);
 		hri_sercomusart_clear_interrupt_ERROR_bit(hw);
+		octsim_uart_errors(_sercom_get_hardware_index(hw), status);
 		device->usart_cb.error_cb(device);
 		status = hri_sercomusart_read_STATUS_reg(hw);
 		hri_sercomusart_clear_STATUS_reg(hw, status);

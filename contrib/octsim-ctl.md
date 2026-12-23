@@ -33,3 +33,37 @@ These are vendor requests to the device on EP0. wIndex selects slots 0–7.
 | SET_PPS | 0x40 | 0xC0 | 0 or 1 | None |
 | GET_PPS | 0xC0 | 0xC1 | 0 | One byte, 0 or 1 |
 | GET_SPEED | 0xC0 | 0xC2 | 0 | Two little-endian uint32 values, Hz and bps, both zero if unavailable |
+| GET_STATS | 0xC0 | 0xC3 | 0 | Nine little-endian uint32 counters in the order below |
+| RESET_STATS | 0x40 | 0xC4 | 0 | None |
+
+## Diagnostics
+
+```sh
+./octsim-ctl --serial "$SERIAL" --slot 0 --reset-stats
+./octsim-ctl --serial "$SERIAL" --slot 1 --reset-stats
+# Run the parallel workload, then capture both slots.
+./octsim-ctl --serial "$SERIAL" --stats
+./octsim-ctl --serial "$SERIAL" --slot 1 --stats
+```
+
+Reading leaves the counters intact. Reset requires an explicit slot and leaves
+PPS and card power alone. Each slot is sampled separately. Counts wrap at
+2^32 and persist across card resets and reinsertion until explicitly cleared
+or the reader reboots.
+
+| Counter | Incremented when |
+| --- | --- |
+| UART overrun | SERCOM reports receive buffer overflow |
+| UART parity | SERCOM reports a parity error |
+| UART framing | SERCOM reports a framing error |
+| Waiting time expired | A card UART deadline expires, including during ATR or PPS |
+| TPDU failed | The slot processes a failed TPDU indication |
+| Unexpected procedure | The T=0 state machine rejects a procedure byte |
+| PPS failed | PPS fails, is unsupported, or its speed cannot be applied |
+| Card removed | Firmware detects a present-to-absent transition |
+| Error deactivation | The slot powers down on a communication or activation error |
+
+One incident can increment several counters. UART counts reflect observed
+flags, not a count of lost bytes. A PC/SC removal event alone does not
+increment Card removed. An unexpected procedure byte is counted at detection
+even if the parent state machine does not process the failure indication.

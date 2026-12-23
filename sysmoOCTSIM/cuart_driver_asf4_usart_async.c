@@ -13,6 +13,7 @@
 #include "ncn8025.h"
 
 #include "cuart.h"
+#include "octsim_uart_stats.h"
 
 #ifndef ENABLE_DBG_UART7
 static struct usart_async_descriptor* SIM_peripheral_descriptors[] = {&SIM0, &SIM1, &SIM2, &SIM3, &SIM4, &SIM5, &SIM6, &SIM7};
@@ -25,6 +26,22 @@ extern struct card_uart *cuart4slot_nr(uint8_t slot_nr);
 /***********************************************************************
  * low-level helper routines
  ***********************************************************************/
+
+/* driver_init.c assigns SERCOMn to SIMn. Ignore early IRQs and debug UARTs. */
+void octsim_uart_errors(uint8_t sercom, uint32_t status)
+{
+	if (sercom >= ARRAY_SIZE(SIM_peripheral_descriptors) || !SIM_peripheral_descriptors[sercom])
+		return;
+	struct card_uart *cuart = cuart4slot_nr(sercom);
+	if (!cuart)
+		return;
+	if (status & SERCOM_USART_STATUS_BUFOVF)
+		cuart_count(cuart, OCTSIM_UART_OVERRUN);
+	if (status & SERCOM_USART_STATUS_PERR)
+		cuart_count(cuart, OCTSIM_UART_PARITY);
+	if (status & SERCOM_USART_STATUS_FERR)
+		cuart_count(cuart, OCTSIM_UART_FRAMING);
+}
 
 static void _SIM_rx_cb(const struct usart_async_descriptor *const io_descr, uint8_t slot_nr)
 {

@@ -98,6 +98,7 @@ static void iso_fsm_slot_icc_set_insertion_status(struct ccid_slot *cs, bool pre
 	cs->icc_present = present;
 
 	if (!present) {
+		cuart_count(ss->cuart, OCTSIM_CARD_REMOVED);
 		osmo_fsm_inst_dispatch(ss->fi, ISO7816_E_CARD_REMOVAL, NULL);
 		card_uart_ctrl(ss->cuart, CUART_CTL_RST, true);
 		card_uart_ctrl(ss->cuart, CUART_CTL_POWER_5V0, false);
@@ -218,6 +219,7 @@ static int iso_handle_fsm_events(struct ccid_slot *cs, bool enable)
 		tpdu = data;
 		LOGPCS(cs, LOGL_DEBUG, "%s(event=%d, data=0)\n", __func__, event);
 
+		cuart_count(ss->cuart, OCTSIM_POWER_OFF_ERROR);
 		/* perform deactivation */
 		card_uart_ctrl(ss->cuart, CUART_CTL_RST, true);
 		card_uart_ctrl(ss->cuart, CUART_CTL_POWER_5V0, false);
@@ -246,6 +248,7 @@ static int iso_handle_fsm_events(struct ccid_slot *cs, bool enable)
 		tpdu = data;
 		LOGPCS(cs, LOGL_DEBUG, "%s(event=%d, data=%s)\n", __func__, event, msgb_hexdump(tpdu));
 
+		cuart_count(ss->cuart, OCTSIM_POWER_OFF_ERROR);
 		/* perform deactivation */
 		card_uart_ctrl(ss->cuart, CUART_CTL_RST, true);
 		card_uart_ctrl(ss->cuart, CUART_CTL_POWER_5V0, false);
@@ -265,8 +268,10 @@ static int iso_handle_fsm_events(struct ccid_slot *cs, bool enable)
 		cs->event = 0;
 		break;
 	case ISO7816_E_TPDU_FAILED_IND:
+		cuart_count(ss->cuart, OCTSIM_TPDU_FAILED);
 		tpdu = data;
 
+		cuart_count(ss->cuart, OCTSIM_POWER_OFF_ERROR);
 		/* perform deactivation */
 		card_uart_ctrl(ss->cuart, CUART_CTL_RST, true);
 		card_uart_ctrl(ss->cuart, CUART_CTL_POWER_5V0, false);
@@ -313,8 +318,10 @@ static int iso_handle_fsm_events(struct ccid_slot *cs, bool enable)
 		/* fall-through */
 	case ISO7816_E_PPS_FAILED_IND:
 pps_failed:
+		cuart_count(ss->cuart, OCTSIM_PPS_FAILED);
 		tpdu = data;
 
+		cuart_count(ss->cuart, OCTSIM_POWER_OFF_ERROR);
 		/* perform deactivation */
 		card_uart_ctrl(ss->cuart, CUART_CTL_RST, true);
 		card_uart_ctrl(ss->cuart, CUART_CTL_POWER_5V0, false);

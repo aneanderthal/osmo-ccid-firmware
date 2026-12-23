@@ -82,16 +82,38 @@ static void board_init(void)
 /* EP0 runs in interrupt context. Never touch the shared I2C bus here. */
 static int32_t octsim_req(uint8_t ep, struct usb_req *req, enum usb_ctrl_stage stage)
 {
-	static uint8_t reply[8] __attribute__((aligned(4)));
+	static uint8_t reply[OCTSIM_STATS_LEN] __attribute__((aligned(4)));
 	struct card_uart *uart;
 	uint32_t hz, baud;
 
 	if (stage != USB_SETUP_STAGE ||
 	    (req->bmRequestType & ~USB_REQT_DIR_MASK) != USB_REQT_TYPE_VENDOR ||
-	    req->bRequest < OCTSIM_SET_PPS || req->bRequest > OCTSIM_GET_SPEED)
+	    req->bRequest < OCTSIM_SET_PPS || req->bRequest > OCTSIM_RESET_STATS)
 		return ERR_NOT_FOUND;
 	if (req->wIndex >= NR_SLOTS)
 		return ERR_INVALID_ARG;
+
+	if (req->bRequest == OCTSIM_GET_STATS || req->bRequest == OCTSIM_RESET_STATS) {
+		bool reset = req->bRequest == OCTSIM_RESET_STATS;
+		if (req->wValue || req->wLength != (reset ? 0 : OCTSIM_STATS_LEN) ||
+		    (req->bmRequestType & USB_REQT_DIR_MASK) != (reset ? USB_REQT_DIR_OUT : USB_REQT_DIR_IN))
+			return ERR_INVALID_ARG;
+		uart = cuart4slot_nr(req->wIndex);
+		if (!uart)
+			return ERR_INVALID_ARG;
+
+		/* Snapshot or clear one slot as a unit, excluding higher-priority
+		 * UART IRQs. Submit the USB transfer after restoring interrupts. */
+		CRITICAL_SECTION_ENTER()
+		for (unsigned i = 0; i < OCTSIM_STAT_COUNT; i++) {
+			if (reset)
+				__atomic_store_n(&uart->stats[i], 0, __ATOMIC_RELAXED);
+			else
+				osmo_store32le(__atomic_load_n(&uart->stats[i], __ATOMIC_RELAXED), reply + 4*i);
+		}
+		CRITICAL_SECTION_LEAVE()
+		return usbdc_xfer(ep, reset ? NULL : reply, req->wLength, reset);
+	}
 
 	struct ccid_slot *cs = &g_ci.slot[req->wIndex];
 	if (req->bRequest == OCTSIM_SET_PPS) {
@@ -108,7 +130,7 @@ static int32_t octsim_req(uint8_t ep, struct usb_req *req, enum usb_ctrl_stage s
 			return ERR_INVALID_ARG;
 		reply[0] = cs->pps_enabled;
 	} else {
-		if (req->wLength != sizeof(reply))
+		if (req->wLength != 8)
 			return ERR_INVALID_ARG;
 		uart = cuart4slot_nr(req->wIndex);
 		hz = uart && cs->icc_present && cs->icc_powered ? uart->u.asf4.current_clock_hz : 0;

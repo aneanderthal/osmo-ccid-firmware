@@ -1399,6 +1399,7 @@ static void tpdu_s_procedure_action(struct osmo_fsm_inst *fi, uint32_t event, vo
 				osmo_fsm_inst_state_chg(fi, TPDU_S_RX_SINGLE, 0, 0);
 			}
 		} else {
+			cuart_count(ip->uart, OCTSIM_UNEXPECTED_PROCEDURE);
 			LOGPFSML(fi, LOGL_ERROR, "Unexpected byte 0x%02x in procedure state (INS=0x%02x)\n", byte, tpduh->ins);
 			osmo_fsm_inst_state_chg(fi, TPDU_S_DONE, 0, 0);
 			osmo_fsm_inst_dispatch(fi->proc.parent, ISO7816_E_TPDU_FAILED_IND, tfp->tpdu);

@@ -8,8 +8,9 @@
 
 static void usage(FILE *out)
 {
-	fprintf(out, "Usage: octsim-ctl --serial SERIAL [--slot 0-7] --status\n"
-		     "       octsim-ctl --serial SERIAL --slot 0-7 --pps enable|disable\n");
+	fprintf(out, "Usage: octsim-ctl --serial SERIAL [--slot 0-7] --status|--stats\n"
+		     "       octsim-ctl --serial SERIAL --slot 0-7 --pps enable|disable\n"
+		     "       octsim-ctl --serial SERIAL --slot 0-7 --reset-stats\n");
 }
 
 static libusb_device_handle *find_reader(const char *serial)
@@ -65,7 +66,7 @@ static int transfer(libusb_device_handle *h, unsigned slot, uint8_t cmd, int val
 		return 0;
 	fprintf(stderr, "Slot %u request 0x%02x: %s%s\n", slot, cmd,
 		rc < 0 ? libusb_error_name(rc) : "short USB response",
-		rc == LIBUSB_ERROR_PIPE ? " (check PPS firmware support)" : "");
+		rc == LIBUSB_ERROR_PIPE ? " (check firmware support for this request)" : "");
 	return -1;
 }
 
@@ -99,15 +100,50 @@ static int query(libusb_device_handle *h, int slot, int setting)
 	return 0;
 }
 
+static int stats(libusb_device_handle *h, int slot)
+{
+	static const char *const names[OCTSIM_STAT_COUNT] = {
+		[OCTSIM_UART_OVERRUN] = "UART overrun",
+		[OCTSIM_UART_PARITY] = "UART parity",
+		[OCTSIM_UART_FRAMING] = "UART framing",
+		[OCTSIM_WTIME_EXPIRED] = "Waiting time expired",
+		[OCTSIM_TPDU_FAILED] = "TPDU failed",
+		[OCTSIM_UNEXPECTED_PROCEDURE] = "Unexpected procedure",
+		[OCTSIM_PPS_FAILED] = "PPS failed",
+		[OCTSIM_CARD_REMOVED] = "Card removed",
+		[OCTSIM_POWER_OFF_ERROR] = "Error deactivation",
+	};
+	unsigned char raw[8][OCTSIM_STATS_LEN];
+	int first = slot < 0 ? 0 : slot;
+	int end = slot < 0 ? 8 : slot + 1;
+
+	for (int i = first; i < end; i++)
+		if (transfer(h, i, OCTSIM_GET_STATS, 0, raw[i], sizeof(raw[i])))
+			return 1;
+
+	printf("%-20s", "Slot");
+	for (int i = first; i < end; i++)
+		printf(" %10d", i);
+	putchar('\n');
+	for (int n = 0; n < OCTSIM_STAT_COUNT; n++) {
+		printf("%-20s", names[n]);
+		for (int i = first; i < end; i++)
+			printf(" %10" PRIu32, read_le32(raw[i] + 4*n));
+		putchar('\n');
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	static const struct option opts[] = {
 		{"serial", required_argument, NULL, 's'}, {"slot", required_argument, NULL, 'n'},
 		{"pps", required_argument, NULL, 'p'}, {"status", no_argument, NULL, 'q'},
+		{"stats", no_argument, NULL, 't'}, {"reset-stats", no_argument, NULL, 'r'},
 		{"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
 	};
 	const char *serial = NULL;
-	int slot = -1, setting = -1, status = 0, opt;
+	int slot = -1, setting = -1, action = 0, opt;
 
 	while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
 		switch (opt) {
@@ -120,17 +156,24 @@ int main(int argc, char **argv)
 			slot = *optarg - '0';
 			break;
 		case 'p':
-			if (setting >= 0) goto invalid;
+			if (action) goto invalid;
+			action = opt;
 			if (!strcmp(optarg, "enable")) setting = 1;
 			else if (!strcmp(optarg, "disable")) setting = 0;
 			else goto invalid;
 			break;
-		case 'q': status = 1; break;
+		case 'q':
+		case 't':
+		case 'r':
+			if (action) goto invalid;
+			action = opt;
+			break;
 		case 'h': usage(stdout); return 0;
 		default: goto invalid;
 		}
 	}
-	if (!serial || optind != argc || status == (setting >= 0) || (!status && slot < 0))
+	if (!serial || optind != argc || !action ||
+	    ((action == 'p' || action == 'r') && slot < 0))
 		goto invalid;
 
 	int rc = libusb_init(NULL);
@@ -140,13 +183,22 @@ int main(int argc, char **argv)
 	}
 	libusb_device_handle *h = find_reader(serial);
 	if (h) {
-		if (status)
-			puts("Slot  PPS (next)  Clock (Hz)  Baud (bps)");
-		for (int i = 0; i < 8; i++)
-			if ((slot < 0 || slot == i) && query(h, i, setting)) {
+		if (action == 't') {
+			rc = stats(h, slot);
+		} else if (action == 'r') {
+			if (transfer(h, slot, OCTSIM_RESET_STATS, 0, NULL, 0))
 				rc = 1;
-				break;
-			}
+			else
+				printf("Slot %d: counters cleared\n", slot);
+		} else {
+			if (action == 'q')
+				puts("Slot  PPS (next)  Clock (Hz)  Baud (bps)");
+			for (int i = 0; i < 8; i++)
+				if ((slot < 0 || slot == i) && query(h, i, setting)) {
+					rc = 1;
+					break;
+				}
+		}
 		libusb_close(h);
 	} else {
 		rc = 1;
