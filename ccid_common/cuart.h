@@ -129,7 +129,8 @@ struct card_uart {
 			uint8_t slot_nr;
 			/* in us, required, no delay breaks _rx_ */
 			uint32_t extrawait_after_rx;
-			uint32_t current_baudrate;
+			volatile uint32_t current_baudrate;
+			volatile uint32_t current_clock_hz;
 		} asf4;
 	} u;
 };

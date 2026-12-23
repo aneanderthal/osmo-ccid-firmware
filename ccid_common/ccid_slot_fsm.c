@@ -35,8 +35,6 @@
 #include "iso7816_fsm.h"
 #include "iso7816_3.h"
 
-#define FAKE_CCID_SETPARAMETERS
-
 struct iso_fsm_slot {
 	/* CCID slot above us */
 	struct ccid_slot *cs;
@@ -44,6 +42,7 @@ struct iso_fsm_slot {
 	struct osmo_fsm_inst *fi;
 	/* UART beneath the ISO7816-3 FSM */
 	struct card_uart *cuart;
+	bool use_pps;
 	/* bSeq of the operation currently in progress */
 	uint8_t seq;
 };
@@ -74,13 +73,13 @@ static const uint8_t sysmousim_sjs1_atr[] = {
 		0x07, 0x18, 0x00, 0x00, 0x01, 0xA5 };
 
 static const struct ccid_pars_decoded iso_fsm_def_pars = {
-	.fi = 372,
+	.fi = 1, /* index for F=372, used by ResetParameters */
 	.di = 1,
 	.clock_stop = CCID_CLOCK_STOP_NOTALLOWED,
 	.inverse_convention = false,
 	.t0 = {
 		.guard_time_etu = 0,
-		.waiting_integer = 0,
+		.waiting_integer = 10,
 	},
 	/* FIXME: T=1 */
 };
@@ -114,6 +113,7 @@ static void iso_fsm_slot_icc_power_on_async(struct ccid_slot *cs, struct msgb *m
 	enum ccid_power_select pwrsel = ipo->bPowerSelect;
 	enum card_uart_ctl cctl;
 
+	ss->use_pps = cs->pps_enabled;
 	ss->seq = ipo->hdr.bSeq;
 	LOGPCS(cs, LOGL_DEBUG, "scheduling power-up\n");
 
@@ -293,20 +293,11 @@ static int iso_handle_fsm_events(struct ccid_slot *cs, bool enable)
 		 * - after ATR while card is idle
 		 * - after PPS while card is idle
 		 */
-#ifndef FAKE_CCID_SETPARAMETERS
-		card_uart_ctrl(ss->cuart, CUART_CTL_SET_CLOCK_FREQ, fmax);
-		card_uart_ctrl(ss->cuart, CUART_CTL_SET_FD, F/D);
+		if (card_uart_ctrl(ss->cuart, CUART_CTL_SET_CLOCK_FREQ, fmax) < 0 ||
+		    card_uart_ctrl(ss->cuart, CUART_CTL_SET_FD, F/D) < 0)
+			goto pps_failed;
 		card_uart_ctrl(ss->cuart, CUART_CTL_WTIME, cs->proposed_pars.t0.waiting_integer * 960 * D_or_one);
-
 		cs->pars = cs->proposed_pars;
-#else
-		//card_uart_ctrl(ss->cuart, CUART_CTL_SET_CLOCK_FREQ, fmax);
-		card_uart_ctrl(ss->cuart, CUART_CTL_SET_FD, F/D);
-		//card_uart_ctrl(ss->cuart, CUART_CTL_WTIME, cs->proposed_pars.t0.waiting_integer);
-
-		cs->pars.fi = cs->proposed_pars.fi;
-		cs->pars.di = cs->proposed_pars.di;
-#endif
 		resp = ccid_gen_parameters_t0(cs, ss->seq, CCID_CMD_STATUS_OK, 0);
 
 		ccid_slot_send_unbusy(cs, resp);
@@ -321,6 +312,7 @@ static int iso_handle_fsm_events(struct ccid_slot *cs, bool enable)
 	 */
 		/* fall-through */
 	case ISO7816_E_PPS_FAILED_IND:
+pps_failed:
 		tpdu = data;
 
 		/* perform deactivation */
@@ -439,14 +431,19 @@ static int iso_fsm_slot_set_params(struct ccid_slot *cs, uint8_t seq, enum ccid_
 
 	LOGPCS(cs, LOGL_DEBUG, "scheduling PPS transfer, PPS1: %2x\n", PPS1);
 
-#ifdef FAKE_CCID_SETPARAMETERS
-	ccid_slot_send_unbusy(cs, ccid_gen_parameters_t0(cs, ss->seq, CCID_CMD_STATUS_OK, 0));
-#else
-	/* pass PPS1 instead of msgb */
-	osmo_fsm_inst_dispatch(ss->fi, ISO7816_E_XCEIVE_PPS_CMD, (void*)PPS1);
-#endif
+	if (!ss->use_pps) {
+		/* Stock firmware acknowledges SetParameters without a card exchange. */
+		ccid_slot_send_unbusy(cs, ccid_gen_parameters_t0(cs, ss->seq, CCID_CMD_STATUS_OK, 0));
+		return 0;
+	}
 
-	/* continues in iso_fsm_clot_user_cb once response/error/timeout is received */
+	/* Reject reserved indices before indexing the tables or dividing by D. */
+	if (pars_dec->fi > 15 || pars_dec->di > 15 ||
+	    !iso7816_3_fi_table[pars_dec->fi] || !iso7816_3_di_table[pars_dec->di])
+		return -10;
+
+	if (osmo_fsm_inst_dispatch(ss->fi, ISO7816_E_XCEIVE_PPS_CMD, (void *)(uintptr_t)PPS1) < 0)
+		return -10;
 	return 0;
 }
 

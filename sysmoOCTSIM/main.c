@@ -76,6 +76,50 @@ static void board_init(void)
 #include <osmocom/core/msgb.h>
 #include "linuxlist_atomic.h"
 #include "ccid_df.h"
+#include "cuart.h"
+#include "octsim_usb.h"
+
+/* EP0 runs in interrupt context. Never touch the shared I2C bus here. */
+static int32_t octsim_req(uint8_t ep, struct usb_req *req, enum usb_ctrl_stage stage)
+{
+	static uint8_t reply[8] __attribute__((aligned(4)));
+	struct card_uart *uart;
+	uint32_t hz, baud;
+
+	if (stage != USB_SETUP_STAGE ||
+	    (req->bmRequestType & ~USB_REQT_DIR_MASK) != USB_REQT_TYPE_VENDOR ||
+	    req->bRequest < OCTSIM_SET_PPS || req->bRequest > OCTSIM_GET_SPEED)
+		return ERR_NOT_FOUND;
+	if (req->wIndex >= NR_SLOTS)
+		return ERR_INVALID_ARG;
+
+	struct ccid_slot *cs = &g_ci.slot[req->wIndex];
+	if (req->bRequest == OCTSIM_SET_PPS) {
+		if ((req->bmRequestType & USB_REQT_DIR_IN) || req->wLength || req->wValue > 1)
+			return ERR_INVALID_ARG;
+		cs->pps_enabled = req->wValue;
+		return usbdc_xfer(ep, NULL, 0, true);
+	}
+
+	if (!(req->bmRequestType & USB_REQT_DIR_IN) || req->wValue)
+		return ERR_INVALID_ARG;
+	if (req->bRequest == OCTSIM_GET_PPS) {
+		if (req->wLength != 1)
+			return ERR_INVALID_ARG;
+		reply[0] = cs->pps_enabled;
+	} else {
+		if (req->wLength != sizeof(reply))
+			return ERR_INVALID_ARG;
+		uart = cuart4slot_nr(req->wIndex);
+		hz = uart && cs->icc_present && cs->icc_powered ? uart->u.asf4.current_clock_hz : 0;
+		baud = hz ? uart->u.asf4.current_baudrate : 0;
+		osmo_store32le(hz, reply);
+		osmo_store32le(baud, reply + 4);
+	}
+	return usbdc_xfer(ep, reply, req->wLength, false);
+}
+
+static struct usbdc_handler octsim_req_h = { NULL, (FUNC_PTR)octsim_req };
 
 struct usb_ep_q {
 	const char *name;
@@ -642,6 +686,7 @@ DWT->FUNCTION1 =    (0b10 << DWT_FUNCTION_DATAVSIZE_Pos) |  /* DATAVSIZE 10 - dw
 	init_extpower_detect();
 	board_init();
 	usb_init();
+	usbdc_register_handler(USBDC_HDL_REQ, &octsim_req_h);
 	usb_start();
 	ccid_app_init();
 

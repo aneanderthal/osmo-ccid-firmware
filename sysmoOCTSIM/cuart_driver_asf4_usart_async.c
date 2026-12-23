@@ -353,7 +353,11 @@ static bool slot_set_isorate(struct card_uart *cuart, enum ncn8025_sim_clkdiv cl
 
 	// set baud rate
 	uint32_t baudrate = (freq * d) / f; // calculate actual baud rate
-	return slot_set_baudrate(cuart, baudrate); // set baud rate
+	cuart->u.asf4.current_clock_hz = 0;
+	if (!slot_set_baudrate(cuart, baudrate))
+		return false;
+	cuart->u.asf4.current_clock_hz = freq;
+	return true;
 }
 
 /***********************************************************************
@@ -491,7 +495,8 @@ static int asf4_usart_ctrl(struct card_uart *cuart, enum card_uart_ctl ctl, int 
 		/* no clock stop support */
 		break;
 	case CUART_CTL_SET_CLOCK_FREQ:
-		ncn8025_get(cuart->u.asf4.slot_nr, &settings);
+		if (ncn8025_get(cuart->u.asf4.slot_nr, &settings) < 0)
+			return -EIO;
 
 		/* 2,5/5/10/20 supported by dividers */
 		enum ncn8025_sim_clkdiv clkdiv = SIM_CLKDIV_1;
@@ -502,13 +507,18 @@ static int asf4_usart_ctrl(struct card_uart *cuart, enum card_uart_ctl ctl, int 
 		if(arg < 5000000)
 			clkdiv = SIM_CLKDIV_8;
 		settings.clkdiv = clkdiv;
-		ncn8025_set(cuart->u.asf4.slot_nr, &settings);
+		cuart->u.asf4.current_clock_hz = 0;
+		if (ncn8025_set(cuart->u.asf4.slot_nr, &settings) < 0)
+			return -EIO;
 		break;
 	case CUART_CTL_SET_FD:
-		ncn8025_get(cuart->u.asf4.slot_nr, &settings);
+		if (ncn8025_get(cuart->u.asf4.slot_nr, &settings) < 0)
+			return -EIO;
 		uint8_t divider = ncn8025_div_val[settings.clkdiv];
-		uint32_t baudrate = (20e6/divider)/arg;
-		slot_set_baudrate(cuart, baudrate);
+		uint32_t clock_hz = 20000000UL / divider;
+		if (arg <= 0 || !slot_set_baudrate(cuart, clock_hz / arg))
+			return -EINVAL;
+		cuart->u.asf4.current_clock_hz = clock_hz;
 		break;
 	case CUART_CTL_GET_BAUDRATE:
 		return cuart->u.asf4.current_baudrate;

@@ -70,6 +70,8 @@ struct ccid_slot {
 	bool icc_in_reset;
 	/* is this slot currently busy with processing a CCID command? */
 	bool cmd_busy;
+	/* Written by EP0, sampled only on IccPowerOn. */
+	volatile bool pps_enabled;
 	/* decided CCID parameters */
 	struct ccid_pars_decoded pars;
 	/* proposed CCID parameters */
