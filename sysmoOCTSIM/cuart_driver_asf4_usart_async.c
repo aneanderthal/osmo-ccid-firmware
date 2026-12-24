@@ -1,6 +1,7 @@
 /* Card (ICC) UART driver for the Atmel ASF4 asynchronous USART */
 
 #include <errno.h>
+#include <string.h>
 
 #include <osmocom/core/linuxlist.h>
 #include <osmocom/core/utils.h>
@@ -444,7 +445,27 @@ static int asf4_usart_async_rx(struct card_uart *cuart, uint8_t *data, size_t le
 
 	OSMO_ASSERT(cuart->driver == &asf4_usart_driver);
 
-	return io_read(&usa_pd->io, data, len);
+	if (len <= 1)
+		return io_read(&usa_pd->io, data, len);
+
+	/* T=0 block completion runs in this UART's RX callback. Its producer
+	 * cannot run again until we return, so no interrupt masking is needed.
+	 * ASF4 stores capacity - 1 in size and uses free-running indices. */
+	struct ringbuffer *rb = &usa_pd->rx;
+	uint32_t available = ringbuffer_num(rb);
+	uint32_t offset = rb->read_index & rb->size;
+	uint32_t first = rb->size + 1 - offset;
+
+	OSMO_ASSERT(data);
+	if (len > available)
+		len = available;
+	if (first > len)
+		first = len;
+	memcpy(data, rb->buf + offset, first);
+	if (first < len)
+		memcpy(data + first, rb->buf, len - first);
+	rb->read_index += len;
+	return len;
 }
 
 #include "ccid_device.h"
