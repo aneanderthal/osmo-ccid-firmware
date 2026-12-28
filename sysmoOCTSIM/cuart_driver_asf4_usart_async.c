@@ -376,6 +376,9 @@ static bool slot_set_baudrate(struct card_uart *cuart, uint32_t baudrate)
 
 	// update cached values
 	cuart->u.asf4.current_baudrate = baudrate;
+	/* Avoid software double division on every RX interrupt. Keep the
+	 * waiting-time rounding separate from the turnaround calculation. */
+	cuart->u.asf4.etu_us = 1000000U / baudrate;
 	/* Preserve the original whole-microsecond delay. No delay breaks RX. */
 	uint32_t wait_us = 1./baudrate * 1000 * 1000;
 	uint32_t ticks = wait_us * (CONF_GCLK_USB_FREQUENCY / 16 / 1000000);

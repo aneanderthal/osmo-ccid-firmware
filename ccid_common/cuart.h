@@ -135,6 +135,7 @@ struct card_uart {
 			const uint8_t *pending_tx;
 			uint16_t pending_len;
 			volatile uint32_t current_baudrate;
+			volatile uint32_t etu_us; /* whole microseconds for waiting time */
 			volatile uint32_t current_clock_hz;
 		} asf4;
 	} u;

@@ -47,12 +47,16 @@ static struct card_uart_driver *cuart_drv_by_name(const char *driver_name)
 /* obtain the current ETU in us */
 static int get_etu_in_us(struct card_uart *cuart)
 {
+#ifdef OCTSIMFWBUILD
+	return cuart->u.asf4.etu_us;
+#else
 	OSMO_ASSERT(cuart);
 	OSMO_ASSERT(cuart->driver);
 	OSMO_ASSERT(cuart->driver->ops);
 	OSMO_ASSERT(cuart->driver->ops->ctrl);
 
 	return 1e6 / cuart->driver->ops->ctrl(cuart, CUART_CTL_GET_BAUDRATE, 0);
+#endif
 }
 
 void card_uart_wtime_restart(struct card_uart *cuart)
