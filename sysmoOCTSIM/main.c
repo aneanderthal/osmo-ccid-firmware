@@ -77,6 +77,7 @@ static void board_init(void)
 #include "linuxlist_atomic.h"
 #include "ccid_df.h"
 #include "cuart.h"
+#include "octsim_turnaround.h"
 #include "octsim_usb.h"
 
 /* EP0 runs in interrupt context. Never touch the shared I2C bus here. */
@@ -602,6 +603,7 @@ char rstcause_buf[RSTCAUSE_STR_SIZE];
 
 void reset_all_stuff_irq(void)
 {
+	octsim_turnaround_reset();
 	SysTick->CTRL &= ~SysTick_CTRL_ENABLE_Msk; // no clock ticks for osmo timers
 
 	Sercom *const sercom_modules[] = SERCOM_INSTS;
@@ -742,6 +744,7 @@ DWT->FUNCTION1 =    (0b10 << DWT_FUNCTION_DATAVSIZE_Pos) |  /* DATAVSIZE 10 - dw
 
 	//prevent spurious interrupts before our driver structs are ready
 	CRITICAL_SECTION_ENTER()
+	octsim_turnaround_init();
 	ccid_instance_init(&g_ci, &c_ops, &iso_fsm_slot_ops, &usb_fs_descs.ccid.class,
 			   data_rates, clock_freqs, "", 0);
 

@@ -67,6 +67,7 @@ struct card_uart_ops {
 	int (*async_rx)(struct card_uart *cuart, uint8_t *data, size_t len);
 
 	int (*ctrl)(struct card_uart *cuart, enum card_uart_ctl ctl, int arg);
+	void (*cancel_pending_tx)(struct card_uart *cuart);
 };
 
 /* Card UART driver */
@@ -130,8 +131,9 @@ struct card_uart {
 		struct {
 			struct usart_async_descriptor *usa_pd;
 			uint8_t slot_nr;
-			/* in us, required, no delay breaks _rx_ */
-			uint32_t extrawait_after_rx;
+			/* Borrow the same buffer as the asynchronous UART until TX completes. */
+			const uint8_t *pending_tx;
+			uint16_t pending_len;
 			volatile uint32_t current_baudrate;
 			volatile uint32_t current_clock_hz;
 		} asf4;

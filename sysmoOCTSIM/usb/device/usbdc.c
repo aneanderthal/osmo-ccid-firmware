@@ -460,8 +460,8 @@ static bool usbdc_set_ftr_req(const uint8_t ep, const struct usb_req *req)
  */
 static void usbdc_softreset(void)
 {
-	reset_all_stuff_irq();
 	was_unconfigured_flag = true;
+	reset_all_stuff_irq();
 }
 
 /**

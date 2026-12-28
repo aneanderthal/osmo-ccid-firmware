@@ -10,6 +10,8 @@
 #include <hal_usart_async.h>
 #include <utils_ringbuffer.h>
 #include "driver_init.h"
+#include "peripheral_clk_config.h"
+#include "octsim_turnaround.h"
 
 #include "ncn8025.h"
 
@@ -23,10 +25,101 @@ static struct usart_async_descriptor* SIM_peripheral_descriptors[] = {&SIM0, &SI
 #endif
 
 extern struct card_uart *cuart4slot_nr(uint8_t slot_nr);
+extern volatile bool was_unconfigured_flag;
 
 /***********************************************************************
  * low-level helper routines
  ***********************************************************************/
+
+/* Each UART has its own one-shot. TC pairs share a generic clock channel,
+ * but never a counter. Use the existing 48 MHz generator at 3 ticks/us. */
+static Tc *const tx_tc[] = TC_INSTS;
+
+void octsim_turnaround_init(void)
+{
+	static const uint8_t clocks[] = { TC0_GCLK_ID, TC2_GCLK_ID, TC4_GCLK_ID, TC6_GCLK_ID };
+
+	hri_mclk_set_APBAMASK_reg(MCLK, MCLK_APBAMASK_TC0 | MCLK_APBAMASK_TC1);
+	hri_mclk_set_APBBMASK_reg(MCLK, MCLK_APBBMASK_TC2 | MCLK_APBBMASK_TC3);
+	hri_mclk_set_APBCMASK_reg(MCLK, MCLK_APBCMASK_TC4 | MCLK_APBCMASK_TC5);
+	hri_mclk_set_APBDMASK_reg(MCLK, MCLK_APBDMASK_TC6 | MCLK_APBDMASK_TC7);
+	for (unsigned i = 0; i < ARRAY_SIZE(clocks); i++) {
+		hri_gclk_write_PCHCTRL_reg(GCLK, clocks[i], CONF_GCLK_USB_SRC | GCLK_PCHCTRL_CHEN);
+		while (!hri_gclk_get_PCHCTRL_reg(GCLK, clocks[i], GCLK_PCHCTRL_CHEN))
+			;
+	}
+
+	for (unsigned i = 0; i < ARRAY_SIZE(tx_tc); i++) {
+		Tc *tc = tx_tc[i];
+		hri_tc_set_CTRLA_SWRST_bit(tc);
+		hri_tc_write_CTRLA_reg(tc, TC_CTRLA_MODE_COUNT16 | TC_CTRLA_PRESCALER_DIV16 |
+				      TC_CTRLA_PRESCSYNC_RESYNC);
+		hri_tc_write_WAVE_reg(tc, TC_WAVE_WAVEGEN_MFRQ);
+		hri_tccount16_write_CC_reg(tc, 0, UINT16_MAX);
+		hri_tc_set_CTRLB_reg(tc, TC_CTRLBSET_ONESHOT);
+		hri_tc_wait_for_sync(tc, TC_SYNCBUSY_CTRLB);
+		hri_tc_set_CTRLA_ENABLE_bit(tc);
+		hri_tc_set_CTRLB_reg(tc, TC_CTRLBSET_CMD_STOP);
+		hri_tc_wait_for_sync(tc, TC_SYNCBUSY_CTRLB);
+		hri_tc_clear_INTFLAG_MC0_bit(tc);
+		hri_tc_set_INTEN_MC0_bit(tc);
+		NVIC_SetPriority(TC0_IRQn + i, NVIC_GetPriority(SERCOM0_0_IRQn));
+		NVIC_ClearPendingIRQ(TC0_IRQn + i);
+		NVIC_EnableIRQ(TC0_IRQn + i);
+	}
+}
+
+static void cancel_pending_tx(struct card_uart *cuart)
+{
+	Tc *tc = tx_tc[cuart->u.asf4.slot_nr];
+
+	CRITICAL_SECTION_ENTER()
+	if (cuart->u.asf4.pending_tx) {
+		cuart->u.asf4.pending_tx = NULL;
+		hri_tc_wait_for_sync(tc, TC_SYNCBUSY_CTRLB);
+		hri_tc_set_CTRLB_reg(tc, TC_CTRLBSET_CMD_STOP);
+		hri_tc_wait_for_sync(tc, TC_SYNCBUSY_CTRLB);
+		hri_tc_clear_INTFLAG_MC0_bit(tc);
+	}
+	CRITICAL_SECTION_LEAVE()
+}
+
+void octsim_turnaround_reset(void)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(tx_tc); i++) {
+		struct card_uart *cuart = cuart4slot_nr(i);
+		if (cuart)
+			cancel_pending_tx(cuart);
+	}
+}
+
+static void turnaround_expired(uint8_t slot)
+{
+	Tc *tc = tx_tc[slot];
+	struct card_uart *cuart = cuart4slot_nr(slot);
+
+	/* A canceled match may already be pending in the NVIC. */
+	if (!hri_tc_get_INTFLAG_MC0_bit(tc))
+		return;
+	hri_tc_clear_INTFLAG_MC0_bit(tc);
+	if (!cuart || !cuart->u.asf4.pending_tx || was_unconfigured_flag)
+		return;
+
+	const uint8_t *data = cuart->u.asf4.pending_tx;
+	cuart->u.asf4.pending_tx = NULL;
+	if (io_write(&cuart->u.asf4.usa_pd->io, data, cuart->u.asf4.pending_len) < 0)
+		card_uart_notification(cuart, CUART_E_HW_ERROR, NULL);
+}
+
+#define TX_TIMER_HANDLER(n) void TC##n##_Handler(void) { turnaround_expired(n); }
+TX_TIMER_HANDLER(0)
+TX_TIMER_HANDLER(1)
+TX_TIMER_HANDLER(2)
+TX_TIMER_HANDLER(3)
+TX_TIMER_HANDLER(4)
+TX_TIMER_HANDLER(5)
+TX_TIMER_HANDLER(6)
+TX_TIMER_HANDLER(7)
 
 /* driver_init.c assigns SERCOMn to SIMn. Ignore early IRQs and debug UARTs. */
 void octsim_uart_errors(uint8_t sercom, uint32_t status)
@@ -283,7 +376,11 @@ static bool slot_set_baudrate(struct card_uart *cuart, uint32_t baudrate)
 
 	// update cached values
 	cuart->u.asf4.current_baudrate = baudrate;
-	cuart->u.asf4.extrawait_after_rx = 1./baudrate * 1000 * 1000;
+	/* Preserve the original whole-microsecond delay. No delay breaks RX. */
+	uint32_t wait_us = 1./baudrate * 1000 * 1000;
+	uint32_t ticks = wait_us * (CONF_GCLK_USB_FREQUENCY / 16 / 1000000);
+	OSMO_ASSERT(ticks <= UINT16_MAX);
+	hri_tccount16_write_CC_reg(tx_tc[slotnr], 0, ticks ? ticks : 1);
 
 	printf("(%u) switching SERCOM clock to GCLK%u (freq = %lu kHz) and baud rate to %lu bps (baud = %u)\r\n", slotnr, (best + 1) * 2, (uint32_t)(round(sercom_glck_freqs[best] / 1000)), baudrate, bauds[best]);
 
@@ -417,6 +514,7 @@ static int asf4_usart_close(struct card_uart *cuart)
 
 	OSMO_ASSERT(cuart->driver == &asf4_usart_driver);
 
+	cancel_pending_tx(cuart);
 	usart_async_disable(usa_pd);
 
 	return 0;
@@ -424,19 +522,26 @@ static int asf4_usart_close(struct card_uart *cuart)
 
 static int asf4_usart_async_tx(struct card_uart *cuart, const uint8_t *data, size_t len)
 {
-	struct usart_async_descriptor *usa_pd = cuart->u.asf4.usa_pd;
-	int rc;
+	Tc *tc = tx_tc[cuart->u.asf4.slot_nr];
 
 	OSMO_ASSERT(cuart->driver == &asf4_usart_driver);
-	OSMO_ASSERT(usart_async_is_tx_empty(usa_pd));
+	OSMO_ASSERT(usart_async_is_tx_empty(cuart->u.asf4.usa_pd));
+	OSMO_ASSERT(len && len <= UINT16_MAX);
 
-	rc = io_write(&usa_pd->io, data, len);
-	if (rc < 0)
-		return rc;
-
-	cuart->tx_busy = true;
-
-	return rc;
+	/* card_uart_tx already owns tx_busy. Publish the buffer and arm the
+	 * timer together so a reset cannot observe a partially queued TX. */
+	CRITICAL_SECTION_ENTER()
+	if (was_unconfigured_flag || !cuart->tx_busy) {
+		len = 0;
+	} else {
+		OSMO_ASSERT(!cuart->u.asf4.pending_tx);
+		cuart->u.asf4.pending_len = len;
+		cuart->u.asf4.pending_tx = data;
+		hri_tc_clear_INTFLAG_MC0_bit(tc);
+		hri_tc_set_CTRLB_reg(tc, TC_CTRLBSET_CMD_RETRIGGER);
+	}
+	CRITICAL_SECTION_LEAVE()
+	return len ? (int)len : -ECANCELED;
 }
 
 static int asf4_usart_async_rx(struct card_uart *cuart, uint8_t *data, size_t len)
@@ -477,6 +582,8 @@ static int asf4_usart_ctrl(struct card_uart *cuart, enum card_uart_ctl ctl, int 
 
 	switch (ctl) {
 	case CUART_CTL_NO_RXTX:
+		if (arg)
+			cancel_pending_tx(cuart);
 
 		/* immediately disables the uart, useful for hw errors (parity, colllision, ...)
 		 * uart is automatically re-enabled during slot_set_isorate which also clears the errors
@@ -486,13 +593,11 @@ static int asf4_usart_ctrl(struct card_uart *cuart, enum card_uart_ctl ctl, int 
 			_usart_async_disable(&cuart->u.asf4.usa_pd->device);
 		break;
 	case CUART_CTL_RX:
-		if (arg){
-			/* no op */
-		} else {
-			delay_us(cuart->u.asf4.extrawait_after_rx);
-		}
+		/* The one-shot in async_tx provides the RX-to-TX guard interval. */
 		break;
 	case CUART_CTL_RST:
+		if (arg)
+			cancel_pending_tx(cuart);
 		ncn8025_get(cuart->u.asf4.slot_nr, &settings);
 		settings.rstin = arg ? true : false;
 		ncn8025_set(cuart->u.asf4.slot_nr, &settings);
@@ -507,6 +612,7 @@ static int asf4_usart_ctrl(struct card_uart *cuart, enum card_uart_ctl ctl, int 
 	case CUART_CTL_POWER_5V0:
 	case CUART_CTL_POWER_3V0:
 	case CUART_CTL_POWER_1V8:
+		cancel_pending_tx(cuart);
 		/* reset everything */
 		slot_set_isorate(cuart, SIM_CLKDIV_8, ISO7816_3_DEFAULT_FD, ISO7816_3_DEFAULT_DD);
 
@@ -584,6 +690,7 @@ static const struct card_uart_ops asf4_usart_ops = {
 	.open = asf4_usart_open,
 	.close = asf4_usart_close,
 	.async_tx = asf4_usart_async_tx,
+	.cancel_pending_tx = cancel_pending_tx,
 	.async_rx = asf4_usart_async_rx,
 	.ctrl = asf4_usart_ctrl,
 };

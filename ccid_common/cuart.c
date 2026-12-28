@@ -181,6 +181,8 @@ int card_uart_ctrl(struct card_uart *cuart, enum card_uart_ctl ctl, int arg)
 void card_uart_tx_abort(struct card_uart *cuart)
 {
 	OSMO_ASSERT(cuart);
+	if (cuart->driver && cuart->driver->ops->cancel_pending_tx)
+		cuart->driver->ops->cancel_pending_tx(cuart);
 	card_uart_wtime_stop(cuart);
 	cuart->tx_busy = false;
 	cuart->rx_after_tx_compl = false;
