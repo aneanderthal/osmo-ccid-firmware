@@ -1,0 +1,3 @@
+# PPS for every slot on every connected sysmoOCTSIM reader.
+# Valid values are enable and disable.
+PPS=enable
