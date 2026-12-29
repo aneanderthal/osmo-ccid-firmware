@@ -2,15 +2,41 @@
 
 Build with `make -C contrib octsim-ctl` using pkg-config and libusb-1.0 development
 headers. The executable needs libusb-1.0 and permission to open the USB device.
-Use the complete USB serial and a zero-based slot. Stock firmware lacks these
-requests and may stall them with LIBUSB_ERROR_PIPE.
+Stock firmware lacks these requests and may stall them with LIBUSB_ERROR_PIPE.
+
+## Selecting readers and slots
+
+Choose exactly one reader selector, either `--serial SERIAL` with the complete
+USB serial or `--all-readers` for every connected sysmoOCTSIM (1d50:6141).
+Choose exactly one operation. Slot numbers are zero-based.
+
+| Operation | No slot selector | `--slot N` | `--all` |
+| --- | --- | --- | --- |
+| `--status` or `--stats` | All eight slots | Slot N | All eight slots |
+| `--pps enable`, `--pps disable` or `--reset-stats` | Error | Slot N | All eight slots |
+
+The same slot selection applies to each selected reader. For example,
+`--all-readers --slot 3` selects slot 3 on each reader.
 
 ```sh
 ./octsim-ctl --serial "$SERIAL" --status
 ./octsim-ctl --serial "$SERIAL" --slot 3 --pps enable
-./octsim-ctl --serial "$SERIAL" --slot 3 --status
-./octsim-ctl --serial "$SERIAL" --slot 3 --pps disable
+./octsim-ctl --serial "$SERIAL" --all --pps disable
+./octsim-ctl --serial "$SERIAL" --all --reset-stats
+./octsim-ctl --all-readers --stats
+./octsim-ctl --all-readers --slot 3 --status
+./octsim-ctl --all-readers --all --pps enable
+./octsim-ctl --all-readers --all --reset-stats
 ```
+
+Fleet operations enumerate once and print a heading per reader with its USB
+bus, address and serial when available. Writes are sequential. A failure
+does not undo successful writes or stop writes to the remaining slots and
+readers. Exit status is 0 for success, 1 for device errors or no matching
+reader, and 2 for invalid arguments. A duplicate serial blocks a named
+selection before any changes are made.
+
+## PPS settings
 
 Settings start disabled and remain in RAM until the reader reboots.
 The utility reads back each change. It does not claim the CCID interface,
@@ -46,8 +72,7 @@ These are vendor requests to the device on EP0. wIndex selects slots 0–7.
 ./octsim-ctl --serial "$SERIAL" --slot 1 --stats
 ```
 
-Reading leaves the counters intact. Reset requires an explicit slot and leaves
-PPS and card power alone. Each slot is sampled separately. Counts wrap at
+Reading leaves the counters intact. Reset leaves PPS and card power alone. Each slot is sampled separately. Counts wrap at
 2^32 and persist across card resets and reinsertion until explicitly cleared
 or the reader reboots.
 

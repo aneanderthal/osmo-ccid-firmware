@@ -2,58 +2,16 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <string.h>
 #include <libusb.h>
 #include "../ccid_common/octsim_usb.h"
 
 static void usage(FILE *out)
 {
-	fprintf(out, "Usage: octsim-ctl --serial SERIAL [--slot 0-7] --status|--stats\n"
-		     "       octsim-ctl --serial SERIAL --slot 0-7 --pps enable|disable\n"
-		     "       octsim-ctl --serial SERIAL --slot 0-7 --reset-stats\n");
-}
-
-static libusb_device_handle *find_reader(const char *serial)
-{
-	libusb_device **devices;
-	libusb_device_handle *found = NULL;
-	ssize_t n = libusb_get_device_list(NULL, &devices);
-
-	if (n < 0) {
-		fprintf(stderr, "USB enumeration: %s\n", libusb_error_name(n));
-		return NULL;
-	}
-	for (ssize_t i = 0; i < n; i++) {
-		struct libusb_device_descriptor desc;
-		libusb_device_handle *h;
-		unsigned char id[256];
-
-		if (libusb_get_device_descriptor(devices[i], &desc) ||
-		    desc.idVendor != 0x1d50 || desc.idProduct != 0x6141 || !desc.iSerialNumber)
-			continue;
-		int rc = libusb_open(devices[i], &h);
-		if (rc < 0) {
-			fprintf(stderr, "Cannot open OCTSIM: %s\n", libusb_error_name(rc));
-			continue;
-		}
-		rc = libusb_get_string_descriptor_ascii(h, desc.iSerialNumber, id, sizeof(id));
-		if (rc < 0 || (size_t)rc != strlen(serial) || memcmp(id, serial, rc)) {
-			libusb_close(h);
-			continue;
-		}
-		if (found) {
-			fprintf(stderr, "Duplicate serial %s, refusing to select a reader\n", serial);
-			libusb_close(h);
-			libusb_close(found);
-			libusb_free_device_list(devices, 1);
-			return NULL;
-		}
-		found = h;
-	}
-	libusb_free_device_list(devices, 1);
-	if (!found)
-		fprintf(stderr, "No accessible OCTSIM with serial %s\n", serial);
-	return found;
+	fprintf(out, "Usage: octsim-ctl (--serial SERIAL | --all-readers) [--slot N | --all] ACTION\n"
+		     "  --status | --stats          Read one slot or all slots (default)\n"
+		     "  --pps enable|disable | --reset-stats   Require --slot 0-7 or --all\n");
 }
 
 static int transfer(libusb_device_handle *h, unsigned slot, uint8_t cmd, int value,
@@ -134,25 +92,130 @@ static int stats(libusb_device_handle *h, int slot)
 	return 0;
 }
 
+static int run_reader(libusb_device_handle *h, int slot, int action, int setting)
+{
+	int failed = 0;
+
+	if (action == 't')
+		return stats(h, slot);
+	if (action == 'q')
+		puts("Slot  PPS (next)  Clock (Hz)  Baud (bps)");
+	for (int i = 0; i < 8; i++) {
+		if (slot >= 0 && slot != i)
+			continue;
+		if (action == 'r') {
+			if (transfer(h, i, OCTSIM_RESET_STATS, 0, NULL, 0))
+				failed = 1;
+			else
+				printf("Slot %d: counters cleared\n", i);
+		} else if (query(h, i, setting))
+			failed = 1;
+	}
+	return failed;
+}
+
+/* A NULL serial selects every OCTSIM in this enumeration. For a named
+ * reader, wait until the scan confirms uniqueness before issuing writes. */
+static int run_readers(const char *serial, int slot, int action, int setting)
+{
+	libusb_device **devices;
+	libusb_device_handle *match = NULL;
+	int failed = 0, count = 0;
+	ssize_t n = libusb_get_device_list(NULL, &devices);
+
+	if (n < 0) {
+		fprintf(stderr, "USB enumeration: %s\n", libusb_error_name(n));
+		return 1;
+	}
+	for (ssize_t i = 0; i < n; i++) {
+		struct libusb_device_descriptor desc;
+		libusb_device *dev = devices[i];
+		libusb_device_handle *h;
+		unsigned char id[256];
+
+		if (libusb_get_device_descriptor(dev, &desc) ||
+		    desc.idVendor != 0x1d50 || desc.idProduct != 0x6141)
+			continue;
+		int rc = libusb_open(dev, &h);
+		if (rc < 0) {
+			fprintf(stderr, "Cannot open OCTSIM %03u/%03u: %s\n",
+				libusb_get_bus_number(dev), libusb_get_device_address(dev),
+				libusb_error_name(rc));
+			if (!serial)
+				failed = 1;
+			continue;
+		}
+		rc = desc.iSerialNumber ? libusb_get_string_descriptor_ascii(h,
+			desc.iSerialNumber, id, sizeof(id)) : 0;
+		if (serial) {
+			if (rc <= 0 || (size_t)rc != strlen(serial) || memcmp(id, serial, rc)) {
+				libusb_close(h);
+				continue;
+			}
+			if (match) {
+				fprintf(stderr, "Duplicate serial %s, refusing to select a reader\n", serial);
+				libusb_close(h);
+				libusb_close(match);
+				libusb_free_device_list(devices, 1);
+				return 1;
+			}
+			match = h;
+			continue;
+		}
+
+		printf("OCTSIM %03u/%03u  %.*s\n", libusb_get_bus_number(dev),
+			libusb_get_device_address(dev), rc > 0 ? rc : 0, id);
+		fflush(stdout);
+		if (run_reader(h, slot, action, setting)) {
+			fprintf(stderr, "OCTSIM %03u/%03u: operation failed\n",
+				libusb_get_bus_number(dev), libusb_get_device_address(dev));
+			failed = 1;
+		}
+		count++;
+		libusb_close(h);
+	}
+	libusb_free_device_list(devices, 1);
+	if (match) {
+		failed = run_reader(match, slot, action, setting);
+		libusb_close(match);
+	} else if (!count) {
+		fprintf(stderr, "No accessible OCTSIM%s%s\n", serial ? " with serial " : "",
+			serial ? serial : "");
+		return 1;
+	}
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	static const struct option opts[] = {
 		{"serial", required_argument, NULL, 's'}, {"slot", required_argument, NULL, 'n'},
+		{"all-readers", no_argument, NULL, 'R'}, {"all", no_argument, NULL, 'a'},
 		{"pps", required_argument, NULL, 'p'}, {"status", no_argument, NULL, 'q'},
 		{"stats", no_argument, NULL, 't'}, {"reset-stats", no_argument, NULL, 'r'},
 		{"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
 	};
 	const char *serial = NULL;
+	bool all_readers = false, all_slots = false;
 	int slot = -1, setting = -1, action = 0, opt;
 
 	while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
 		switch (opt) {
+		case 'R':
+			if (serial || all_readers) goto invalid;
+			all_readers = true;
+			break;
 		case 's':
-			if (serial || !*optarg) goto invalid;
+			if (serial || all_readers || !*optarg) goto invalid;
 			serial = optarg;
 			break;
+		case 'a':
+			if (slot >= 0 || all_slots) goto invalid;
+			all_slots = true;
+			break;
 		case 'n':
-			if (slot >= 0 || *optarg < '0' || *optarg > '7' || optarg[1]) goto invalid;
+			if (slot >= 0 || all_slots || *optarg < '0' || *optarg > '7' || optarg[1])
+				goto invalid;
 			slot = *optarg - '0';
 			break;
 		case 'p':
@@ -172,8 +235,8 @@ int main(int argc, char **argv)
 		default: goto invalid;
 		}
 	}
-	if (!serial || optind != argc || !action ||
-	    ((action == 'p' || action == 'r') && slot < 0))
+	if ((!serial && !all_readers) || optind != argc || !action ||
+	    ((action == 'p' || action == 'r') && slot < 0 && !all_slots))
 		goto invalid;
 
 	int rc = libusb_init(NULL);
@@ -181,28 +244,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "libusb: %s\n", libusb_error_name(rc));
 		return 1;
 	}
-	libusb_device_handle *h = find_reader(serial);
-	if (h) {
-		if (action == 't') {
-			rc = stats(h, slot);
-		} else if (action == 'r') {
-			if (transfer(h, slot, OCTSIM_RESET_STATS, 0, NULL, 0))
-				rc = 1;
-			else
-				printf("Slot %d: counters cleared\n", slot);
-		} else {
-			if (action == 'q')
-				puts("Slot  PPS (next)  Clock (Hz)  Baud (bps)");
-			for (int i = 0; i < 8; i++)
-				if ((slot < 0 || slot == i) && query(h, i, setting)) {
-					rc = 1;
-					break;
-				}
-		}
-		libusb_close(h);
-	} else {
-		rc = 1;
-	}
+	rc = run_readers(serial, slot, action, setting);
 	libusb_exit(NULL);
 	return rc;
 invalid:
